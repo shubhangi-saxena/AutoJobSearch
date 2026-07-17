@@ -413,7 +413,7 @@ def run():
             print("[NAUKRI] Login could not be verified. Complete login in browser and rerun.")
             return
 
-        page.goto("https://www.naukri.com/python-jobs?jobAge=1", wait_until="domcontentloaded")
+        page.goto("https://www.naukri.com/genai-jobs?jobAge=1", wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
         apply_last_24h_filter(page)
         # Do not pre-filter by experience — evaluate only salary and freshness
