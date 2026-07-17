@@ -416,7 +416,7 @@ def run():
         page.goto("https://www.naukri.com/python-jobs?jobAge=1", wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
         apply_last_24h_filter(page)
-        apply_experience_filter_under_8(page)
+        # Do not pre-filter by experience — evaluate only salary and freshness
         apply_salary_filter_lpa_range(page, min_lpa=25.0, max_lpa=1000.0)
 
         processed = 0
@@ -461,10 +461,7 @@ def run():
                     print(f"[NAUKRI][SKIP] Not last-24h posting: {posted}")
                     continue
 
-                exp_bounds = parse_exp_bounds_years(experience_text)
-                if exp_bounds and exp_bounds[1] > max_experience_years:
-                    print(f"[NAUKRI][SKIP] Experience {exp_bounds} exceeds max {max_experience_years}")
-                    continue
+                # Experience filter disabled — proceed based on salary and freshness only
 
                 if salary and not salary_meets_user_target(salary, location, min_salary):
                     print(f"[NAUKRI][SKIP] Salary '{salary}' does not meet min {min_salary} INR annual")
@@ -488,11 +485,7 @@ def run():
 
                 detail_salary = detail.locator("span.sal, li.salary span, span.salary, div.salary").first.inner_text(timeout=1000) if detail.locator("span.sal, li.salary span, span.salary, div.salary").count() else ""
                 detail_exp = detail.locator("span.expwdth, li.experience span, span.experience, div.exp, div.experience").first.inner_text(timeout=1000) if detail.locator("span.expwdth, li.experience span, span.experience, div.exp, div.experience").count() else ""
-                detail_exp_bounds = parse_exp_bounds_years(detail_exp)
-                if detail_exp_bounds and detail_exp_bounds[1] > max_experience_years:
-                    print(f"[NAUKRI][SKIP] Detail experience {detail_exp_bounds} exceeds max {max_experience_years}")
-                    detail.close()
-                    continue
+                # Detailed experience check disabled
 
                 effective_salary = salary or detail_salary
                 if effective_salary and not salary_meets_user_target(effective_salary, location, min_salary):
