@@ -453,16 +453,21 @@ def run():
                 experience_text = card.locator("span.expwdth, li.experience span, span.experience").first.inner_text(timeout=1000) if card.locator("span.expwdth, li.experience span, span.experience").count() else ""
                 posted = card.locator("span.job-post-day, span.job-post-day span, span.job-post-day-time, div.jobTupleFooter span").first.inner_text(timeout=1000) if card.locator("span.job-post-day, span.job-post-day span, span.job-post-day-time, div.jobTupleFooter span").count() else ""
 
+                # Debug: show card metadata before filters
                 print(f"[NAUKRI] Opening card {i + 1}/{total}: {title} | {company} | posted: {posted}")
+                print(f"[NAUKRI][DEBUG] Salary: '{salary}' | Experience: '{experience_text}' | Location: '{location}'")
 
                 if not is_last_24h_posting(posted):
+                    print(f"[NAUKRI][SKIP] Not last-24h posting: {posted}")
                     continue
 
                 exp_bounds = parse_exp_bounds_years(experience_text)
                 if exp_bounds and exp_bounds[1] > max_experience_years:
+                    print(f"[NAUKRI][SKIP] Experience {exp_bounds} exceeds max {max_experience_years}")
                     continue
 
                 if salary and not salary_meets_user_target(salary, location, min_salary):
+                    print(f"[NAUKRI][SKIP] Salary '{salary}' does not meet min {min_salary} INR annual")
                     continue
 
                 href = card.locator("a.title, a.jobTupleHeader").first.get_attribute("href") or ""
@@ -485,11 +490,13 @@ def run():
                 detail_exp = detail.locator("span.expwdth, li.experience span, span.experience, div.exp, div.experience").first.inner_text(timeout=1000) if detail.locator("span.expwdth, li.experience span, span.experience, div.exp, div.experience").count() else ""
                 detail_exp_bounds = parse_exp_bounds_years(detail_exp)
                 if detail_exp_bounds and detail_exp_bounds[1] > max_experience_years:
+                    print(f"[NAUKRI][SKIP] Detail experience {detail_exp_bounds} exceeds max {max_experience_years}")
                     detail.close()
                     continue
 
                 effective_salary = salary or detail_salary
                 if effective_salary and not salary_meets_user_target(effective_salary, location, min_salary):
+                    print(f"[NAUKRI][SKIP] Effective salary '{effective_salary}' does not meet min {min_salary} INR annual")
                     detail.close()
                     continue
 
@@ -504,12 +511,14 @@ def run():
                     ],
                 )
                 if not apply_btn:
+                    print(f"[NAUKRI][SKIP] No direct apply button on detail page: {detail.url}")
                     append_external_link(csv_path, "naukri", title, company, location, detail.url, "No direct apply button")
                     detail.close()
                     continue
 
                 btn_text = (apply_btn.inner_text() or "").lower()
                 if "company site" in btn_text:
+                    print(f"[NAUKRI][SKIP] Apply directs to company site: {detail.url}")
                     append_external_link(csv_path, "naukri", title, company, location, detail.url, "Apply on company site button (skipped)")
                     detail.close()
                     continue
@@ -518,6 +527,7 @@ def run():
                     continue
 
                 if not is_internal_naukri(detail.url):
+                    print(f"[NAUKRI][SKIP] External job page: {detail.url}")
                     append_external_link(csv_path, "naukri", title, company, location, detail.url, "External job page")
                     detail.close()
                     continue
