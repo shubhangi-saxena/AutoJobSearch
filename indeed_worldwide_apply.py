@@ -1,12 +1,14 @@
 import os
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from dotenv import load_dotenv
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from job_apply_utils import append_external_link, read_bool_env, salary_meets_user_target
+from ai_job_agent import build_agent
+from job_apply_utils import ask_for_missing_answer, append_external_link, read_bool_env, salary_meets_user_target
+from resume_utils import build_job_search_terms, find_resume_path, read_resume_text
 
 INDEED_DOMAINS = [
     "in.indeed.com",
@@ -22,6 +24,22 @@ INDEED_DOMAINS = [
 ]
 
 
+def get_resume_job_context():
+    load_dotenv()
+    resume_path = find_resume_path(os.getenv("RESUME_PATH"))
+    resume_text = read_resume_text(resume_path)
+    desired_salary = int(os.getenv("DESIRED_SALARY_INR", os.getenv("MIN_SALARY_INR", "2500000")))
+    terms = build_job_search_terms(resume_text, desired_salary_inr=desired_salary)
+    return resume_path, terms
+
+
+def is_resume_relevant(title: str, company: str, location: str, salary_text: str, keywords) -> bool:
+    if not keywords:
+        return True
+    haystack = " ".join([title, company, location, salary_text]).lower()
+    return any(keyword.lower() in haystack for keyword in keywords)
+
+
 def is_internal_indeed(url: str) -> bool:
     try:
         host = urlparse(url).netloc.lower()
@@ -33,6 +51,36 @@ def is_internal_indeed(url: str) -> bool:
 def is_closed_error(ex: Exception) -> bool:
     msg = str(ex).lower()
     return "has been closed" in msg or "target page" in msg or "targetclosederror" in msg
+
+
+def fill_indeed_questions(page, csv_path: str):
+    inputs = page.locator('input[type="text"], input[type="tel"], input[type="number"], textarea, select')
+    for i in range(inputs.count()):
+        field = inputs.nth(i)
+        try:
+            if not field.is_visible():
+                continue
+        except Exception:
+            continue
+
+        label = ""
+        try:
+            label = (field.get_attribute("aria-label") or "") + " " + (field.get_attribute("placeholder") or "") + " " + (field.get_attribute("name") or "")
+        except Exception:
+            pass
+        label = label.strip()
+        if not label:
+            continue
+
+        if field.evaluate("el => el.tagName.toLowerCase()") == "select":
+            continue
+
+        answer = ask_for_missing_answer(label, csv_path=csv_path)
+        if answer:
+            try:
+                field.fill(answer)
+            except Exception:
+                pass
 
 
 def click_visible_button_by_exact_text(page, text: str) -> bool:
@@ -223,12 +271,15 @@ def run():
     email = os.getenv("INDEED_EMAIL", "")
     password = os.getenv("INDEED_PASSWORD", "")
     passkey = os.getenv("INDEED_PASSKEY", "")
-    min_salary = float(os.getenv("MIN_SALARY_INR", "2500000"))
+    min_salary = float(os.getenv("DESIRED_SALARY_INR", os.getenv("MIN_SALARY_INR", "2500000")))
     max_jobs = int(os.getenv("MAX_JOBS_PER_PLATFORM", "30"))
     csv_path = os.getenv("EXTERNAL_CSV_PATH", "external_apply_links.csv")
     state_path = os.getenv("INDEED_STATE_PATH", ".indeed_storage_state.json")
     login_wait = int(os.getenv("LOGIN_WAIT_SECONDS", "35"))
     headless = read_bool_env("HEADLESS", False)
+    resume_path, resume_terms = get_resume_job_context()
+    keywords = resume_terms["keywords"]
+    agent = build_agent()
 
     if not email:
         raise ValueError("Set INDEED_EMAIL in .env")
@@ -248,7 +299,8 @@ def run():
             return
 
         for domain in INDEED_DOMAINS:
-            search_url = f"https://{domain}/jobs?q=python"
+            search_terms = " ".join(keywords[:4]) if keywords else "python"
+            search_url = f"https://{domain}/jobs?q={quote(search_terms)}"
             print(f"[INDEED] Scanning {domain}")
             try:
                 if page.is_closed():
@@ -280,8 +332,15 @@ def run():
                 except Exception:
                     continue
 
+                if not is_resume_relevant(title, company, location, salary, keywords):
+                    print(f"[INDEED][SKIP] Resume keywords not present: {title} | {company}")
+                    continue
+
                 if salary and not salary_meets_user_target(salary, location, min_salary):
                     continue
+
+                plan = agent.build_application_plan(title, company, salary or "", resume_path)
+                print(f"[INDEED][AI] {plan.get('summary')} | keywords: {', '.join(plan.get('matching_keywords', [])[:4])}")
 
                 job_link = card.locator("h2 a, a.jcs-JobTitle")
                 href = job_link.first.get_attribute("href") if job_link.count() else ""
@@ -326,6 +385,7 @@ def run():
                                 'button:has-text("Submit")'
                             )
                             if submit_btn.count() > 0:
+                                fill_indeed_questions(detail, csv_path)
                                 submit_btn.first.click()
                                 detail.wait_for_timeout(2000)
                                 print(f"[INDEED:{domain}] Submitted: {title} | {company} | {salary}")

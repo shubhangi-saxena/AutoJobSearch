@@ -4,6 +4,8 @@ import re
 from datetime import datetime
 from typing import Optional, Tuple
 
+from application_memory import get_answer_for_question, store_answer
+
 INR_PER_UNIT = {
     "inr": 1.0,
     "rs": 1.0,
@@ -142,6 +144,21 @@ def salary_meets_user_target(salary_text: str, location: str, min_salary_inr_ann
 
     inr_amount = salary_text_to_inr_annual(salary_text)
     return inr_amount is not None and inr_amount >= min_salary_inr_annual
+
+
+def ask_for_missing_answer(question: str, csv_path: Optional[str] = None) -> str:
+    existing = get_answer_for_question(question, csv_path=csv_path)
+    if existing:
+        print(f"[AI-ASK] Reused saved answer for: {question}")
+        return existing
+
+    print(f"[AI-ASK] New question detected: {question}")
+    print("[AI-ASK] Please type your answer in the terminal and press Enter.")
+    answer = input("Answer: ").strip()
+    if answer:
+        store_answer(question, answer, csv_path=csv_path)
+        print(f"[AI-ASK] Saved answer for: {question}")
+    return answer
 
 
 def append_external_link(

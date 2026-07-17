@@ -7,12 +7,41 @@ from dotenv import load_dotenv
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
+from ai_job_agent import build_agent
 from job_apply_utils import (
+    ask_for_missing_answer,
     append_external_link,
     read_bool_env,
     salary_meets_user_target,
     salary_text_to_inr_annual,
 )
+from resume_utils import build_job_search_terms, find_resume_path, read_resume_text
+
+
+def get_resume_job_context():
+    load_dotenv()
+    resume_path = find_resume_path(os.getenv("RESUME_PATH"))
+    resume_text = read_resume_text(resume_path)
+    desired_salary = int(os.getenv("DESIRED_SALARY_INR", os.getenv("MIN_SALARY_INR", "2500000")))
+    terms = build_job_search_terms(resume_text, desired_salary_inr=desired_salary)
+    return resume_path, terms
+
+
+def is_resume_relevant(title: str, company: str, location: str, salary_text: str, keywords) -> bool:
+    if not keywords:
+        return True
+    haystack = " ".join([title, company, location, salary_text]).lower()
+    return any(keyword.lower() in haystack for keyword in keywords)
+
+
+def slugify_keywords(keywords) -> str:
+    tokens = []
+    for keyword in keywords[:4]:
+        token = re.sub(r"[^a-z0-9]+", "-", str(keyword).strip().lower())
+        token = token.strip("-")
+        if token:
+            tokens.append(token)
+    return "-".join(tokens) or "python"
 
 
 def is_internal_naukri(url: str) -> bool:
@@ -201,6 +230,47 @@ def first_visible(page, selectors):
     return None
 
 
+def looks_like_apply_button_text(text: str) -> bool:
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    if "apply" in t:
+        return True
+    return False
+
+
+def click_with_scroll(page, locator) -> bool:
+    for _ in range(3):
+        try:
+            locator.scroll_into_view_if_needed()
+            page.mouse.wheel(0, 400)
+            locator.click(force=True, timeout=2000)
+            return True
+        except Exception:
+            page.wait_for_timeout(500)
+    return False
+
+
+def build_next_search_url(current_url: str, next_page: int) -> str:
+    parsed = urlparse(current_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith(f"-{next_page - 1}"):
+        base = path[: -(len(str(next_page - 1)) + 1)]
+    else:
+        base = path
+    if base.endswith("-jobs"):
+        base = base[:-5]
+    if not base.endswith("jobs") and not base.endswith("-jobs"):
+        base = base + "-jobs"
+    if next_page == 1:
+        return f"{parsed.scheme}://{parsed.netloc}{base}?{parsed.query}" if parsed.query else f"{parsed.scheme}://{parsed.netloc}{base}"
+    return f"{parsed.scheme}://{parsed.netloc}{base}-{next_page}?{parsed.query}" if parsed.query else f"{parsed.scheme}://{parsed.netloc}{base}-{next_page}"
+
+
+def get_job_cards(page):
+    return page.locator("article.jobTuple, div.jobTuple, div.srp-jobtuple-wrapper, div.cust-job-tuple")
+
+
 def apply_last_24h_filter(page):
     for trigger in [
         'span:has-text("Date Posted")',
@@ -210,12 +280,9 @@ def apply_last_24h_filter(page):
     ]:
         loc = page.locator(trigger)
         if loc.count() > 0:
-            try:
-                loc.first.click()
-                page.wait_for_timeout(500)
+            if click_with_scroll(page, loc.first):
+                page.wait_for_timeout(800)
                 break
-            except Exception:
-                pass
 
     for opt in [
         'label:has-text("Last 1 day")',
@@ -227,12 +294,9 @@ def apply_last_24h_filter(page):
     ]:
         loc = page.locator(opt)
         if loc.count() > 0:
-            try:
-                loc.first.click()
+            if click_with_scroll(page, loc.first):
                 page.wait_for_timeout(1200)
                 return
-            except Exception:
-                continue
 
 
 def parse_exp_bounds_years(text: str):
@@ -250,8 +314,17 @@ def parse_exp_bounds_years(text: str):
 
 def parse_salary_bounds_lpa(text: str):
     t = (text or "").lower().replace(",", "")
+    if not t:
+        return None
+
+    if re.search(r"\b\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?\b", t):
+        nums = re.findall(r"\d+(?:\.\d+)?", t)
+        if len(nums) >= 2:
+            return float(nums[0]), float(nums[1])
+
     if not any(k in t for k in ["lac", "lakh", "lpa", "cr", "crore"]):
         return None
+
     nums = re.findall(r"\d+(?:\.\d+)?", t)
     if not nums:
         return None
@@ -266,18 +339,24 @@ def parse_salary_bounds_lpa(text: str):
 
 
 def click_matching_filter_labels(page, matcher, max_clicks=12):
-    labels = page.locator("label:visible")
+    labels = page.locator("label:visible, span:visible")
     clicked = 0
     seen = set()
     for i in range(labels.count()):
         if clicked >= max_clicks:
             break
         lb = labels.nth(i)
-        text = (lb.inner_text() or "").strip().lower()
-        if not text or text in seen:
+        try:
+            if not lb.is_visible():
+                continue
+        except Exception:
             continue
-        seen.add(text)
-        if not matcher(text):
+
+        text = (lb.inner_text() or "").strip()
+        if not text or text.lower() in seen:
+            continue
+        seen.add(text.lower())
+        if not matcher(text.lower()):
             continue
         try:
             cb = lb.locator('input[type="checkbox"]')
@@ -286,9 +365,9 @@ def click_matching_filter_labels(page, matcher, max_clicks=12):
             checked = False
         if not checked:
             try:
-                lb.click()
-                page.wait_for_timeout(350)
-                clicked += 1
+                if click_with_scroll(page, lb):
+                    page.wait_for_timeout(350)
+                    clicked += 1
             except Exception:
                 continue
     return clicked
@@ -305,25 +384,78 @@ def apply_experience_filter_under_8(page):
     print(f"[NAUKRI] Experience filter selections (<=8 years): {c}")
 
 
-def apply_salary_filter_lpa_range(page, min_lpa=25.0, max_lpa=1000.0):
-    def matcher(t):
-        b = parse_salary_bounds_lpa(t)
-        if bool(b) and b[0] >= min_lpa and b[0] <= max_lpa:
-            return True
-        # Some filter labels use raw INR ranges like "2,500,000-5,000,000" —
-        # try parsing an INR annual amount and compare against min_lpa.
-        try:
-            inr_amt = salary_text_to_inr_annual(t)
-            if inr_amt is not None:
-                return inr_amt >= (min_lpa * 100000)
-        except Exception:
-            pass
+def parse_salary_ranges_lpa(raw: str):
+    if not raw:
+        return [(25.0, 50.0), (50.0, 75.0)]
+
+    ranges = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            low, high = part.split("-", 1)
+            try:
+                ranges.append((float(low.strip()), float(high.strip())))
+            except Exception:
+                continue
+        else:
+            try:
+                value = float(part)
+                ranges.append((value, value))
+            except Exception:
+                continue
+
+    normalized = []
+    for low, high in ranges:
+        if high < low:
+            low, high = high, low
+        normalized.append((low, high))
+
+    if not normalized:
+        return [(25.0, 50.0), (50.0, 75.0)]
+
+    return normalized
+
+
+def salary_range_matches_selection(text: str, selected_ranges) -> bool:
+    bounds = parse_salary_bounds_lpa(text)
+    if not bounds:
         return False
 
-    c = click_matching_filter_labels(page, matcher, max_clicks=12)
+    for low, high in selected_ranges:
+        if bounds[0] < low - 1e-9:
+            continue
+        if bounds[1] > high + 1e-9:
+            continue
+        return True
+    return False
+
+
+def apply_salary_filter_lpa_range(page, ranges=None, max_clicks=12):
+    selected_ranges = ranges or [(25.0, 50.0), (50.0, 75.0)]
+    if not selected_ranges:
+        selected_ranges = [(25.0, 50.0), (50.0, 75.0)]
+
+    for trigger in [
+        'span:has-text("Salary")',
+        'div:has-text("Salary")',
+        'span:has-text("Salary Range")',
+        'div:has-text("Salary Range")',
+    ]:
+        loc = page.locator(trigger)
+        if loc.count() > 0:
+            click_with_scroll(page, loc.first)
+            page.wait_for_timeout(500)
+            break
+
+    def matcher(t):
+        return salary_range_matches_selection(t, selected_ranges)
+
+    c = click_matching_filter_labels(page, matcher, max_clicks=max_clicks)
     if c:
         page.wait_for_timeout(1200)
-    print(f"[NAUKRI] Salary filter selections (>= {min_lpa} LPA): {c}")
+    print(f"[NAUKRI] Salary filter selections: {selected_ranges} -> {c}")
 
 
 def is_last_24h_posting(text: str) -> bool:
@@ -336,7 +468,7 @@ def is_last_24h_posting(text: str) -> bool:
     return bool(m and int(m.group(1)) <= 1)
 
 
-def fill_naukri_questions(page):
+def fill_naukri_questions(page, csv_path: str):
     values = {
         "name": os.getenv("APPLICANT_NAME", ""),
         "phone": os.getenv("APPLICANT_PHONE", ""),
@@ -374,11 +506,23 @@ def fill_naukri_questions(page):
         elif "name" in label:
             answer = values["name"]
 
+        if not label and not answer:
+            label = (f.get_attribute("placeholder") or "").strip()
+
         if answer:
             try:
                 f.fill(answer)
             except Exception:
                 pass
+        else:
+            label = (label or "").strip()
+            if label:
+                answer = ask_for_missing_answer(label, csv_path=csv_path)
+                if answer:
+                    try:
+                        f.fill(answer)
+                    except Exception:
+                        pass
 
     yes = page.locator('label:has-text("Yes"), span:has-text("Yes")')
     if yes.count() > 0:
@@ -393,13 +537,16 @@ def run():
 
     email = os.getenv("NAUKRI_EMAIL", "")
     password = os.getenv("NAUKRI_PASSWORD", "")
-    min_salary = float(os.getenv("MIN_SALARY_INR", "2500000"))
+    min_salary = float(os.getenv("DESIRED_SALARY_INR", os.getenv("MIN_SALARY_INR", "2500000")))
     max_experience_years = float(os.getenv("MAX_EXPERIENCE_YEARS", "8"))
-    max_jobs = int(os.getenv("MAX_JOBS_PER_PLATFORM", "30"))
+    max_jobs = int(os.getenv("MAX_JOBS_PER_PLATFORM", "60"))
     csv_path = os.getenv("EXTERNAL_CSV_PATH", "external_apply_links.csv")
     state_path = os.getenv("NAUKRI_STATE_PATH", ".naukri_storage_state.json")
     login_wait = int(os.getenv("LOGIN_WAIT_SECONDS", "35"))
     headless = read_bool_env("HEADLESS", False)
+    resume_path, resume_terms = get_resume_job_context()
+    keywords = resume_terms["keywords"]
+    agent = build_agent()
 
     if not email or not password:
         raise ValueError("Set NAUKRI_EMAIL and NAUKRI_PASSWORD in .env")
@@ -413,21 +560,34 @@ def run():
             print("[NAUKRI] Login could not be verified. Complete login in browser and rerun.")
             return
 
-        page.goto("https://www.naukri.com/genai-jobs?jobAge=1", wait_until="domcontentloaded")
+        search_slug = slugify_keywords(keywords)
+        page.goto(f"https://www.naukri.com/{search_slug}-jobs?jobAge=1", wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
         apply_last_24h_filter(page)
-        # Do not pre-filter by experience — evaluate only salary and freshness
-        apply_salary_filter_lpa_range(page, min_lpa=25.0, max_lpa=1000.0)
+        salary_ranges = os.getenv("SALARY_RANGES_LPA", "25-50,50-75")
+        apply_salary_filter_lpa_range(page, ranges=parse_salary_ranges_lpa(salary_ranges))
 
         processed = 0
         page_index = 1
         applied_count = 0
 
         while processed < max_jobs:
-            cards = page.locator("article.jobTuple, div.jobTuple, div.srp-jobtuple-wrapper, div.cust-job-tuple")
+            cards = get_job_cards(page)
             if cards.count() == 0:
                 page.mouse.wheel(0, 2200)
                 page.wait_for_timeout(1200)
+                cards = get_job_cards(page)
+
+            if cards.count() == 0:
+                print("[NAUKRI] No cards found on this page. Trying next page.")
+                next_url = build_next_search_url(page.url, page_index + 1)
+                try:
+                    page.goto(next_url, wait_until="domcontentloaded")
+                    page.wait_for_timeout(3000)
+                    page_index += 1
+                    continue
+                except Exception:
+                    break
 
             card_count = cards.count()
             if card_count == 0:
@@ -437,11 +597,15 @@ def run():
             print(f"[NAUKRI] Page {page_index}: found {card_count} cards, processing {total}.")
 
             for i in range(total):
-                processed += 1
                 if not ensure_logged_in(page, email, password, login_wait):
                     print("[NAUKRI] Re-login failed. Stopping script.")
                     return
 
+                cards = get_job_cards(page)
+                if i >= cards.count():
+                    break
+
+                processed += 1
                 card = cards.nth(i)
                 if card.locator('text=Applied').count() > 0 or card.locator('text=Already Applied').count() > 0:
                     continue
@@ -462,6 +626,10 @@ def run():
                     continue
 
                 # Experience filter disabled — proceed based on salary and freshness only
+
+                if not is_resume_relevant(title, company, location, salary, keywords):
+                    print(f"[NAUKRI][SKIP] Resume keywords not present in title/company: {title} | {company}")
+                    continue
 
                 if salary and not salary_meets_user_target(salary, location, min_salary):
                     print(f"[NAUKRI][SKIP] Salary '{salary}' does not meet min {min_salary} INR annual")
@@ -493,16 +661,35 @@ def run():
                     detail.close()
                     continue
 
-                apply_btn = first_visible(
-                    detail,
-                    [
-                        'button:has-text("Apply on company site")',
-                        'a:has-text("Apply on company site")',
-                        'button:has-text("Apply")',
-                        'a:has-text("Apply")',
-                        '[class*="apply"]',
-                    ],
-                )
+                plan = agent.build_application_plan(title, company, "", resume_path)
+                print(f"[NAUKRI][AI] {plan.get('summary')} | keywords: {', '.join(plan.get('matching_keywords', [])[:4])}")
+
+                apply_btn = None
+                for selector in [
+                    'button:has-text("Apply")',
+                    'a:has-text("Apply")',
+                    'button:has-text("Apply Now")',
+                    'a:has-text("Apply Now")',
+                    'button[class*="apply"]',
+                    'a[class*="apply"]',
+                    '[class*="apply"]',
+                ]:
+                    candidate = detail.locator(selector)
+                    if candidate.count() == 0:
+                        continue
+                    for idx in range(min(candidate.count(), 6)):
+                        el = candidate.nth(idx)
+                        try:
+                            if el.is_visible():
+                                text = (el.inner_text() or "").strip()
+                                if looks_like_apply_button_text(text) and "applied" not in text.lower():
+                                    apply_btn = el
+                                    break
+                        except Exception:
+                            continue
+                    if apply_btn:
+                        break
+
                 if not apply_btn:
                     print(f"[NAUKRI][SKIP] No direct apply button on detail page: {detail.url}")
                     append_external_link(csv_path, "naukri", title, company, location, detail.url, "No direct apply button")
@@ -527,9 +714,10 @@ def run():
 
                 try:
                     print(f"[NAUKRI] Clicking Apply: {title} | {company}")
-                    apply_btn.click()
-                    detail.wait_for_timeout(3000)
-                    fill_naukri_questions(detail)
+                    if not click_with_scroll(detail, apply_btn):
+                        raise RuntimeError("apply button click failed")
+                    detail.wait_for_timeout(4000)
+                    fill_naukri_questions(detail, csv_path)
 
                     second_step = first_visible(
                         detail,
@@ -560,25 +748,20 @@ def run():
                         print("[NAUKRI] Browser/tab was closed. Stopping script cleanly.")
                         return
                     append_external_link(csv_path, "naukri", title, company, location, detail.url, f"Apply error: {ex}")
+                finally:
+                    if not detail.is_closed():
+                        detail.close()
+                    if not page.is_closed():
+                        page.wait_for_timeout(1000)
 
-                if not detail.is_closed():
-                    detail.close()
-                time.sleep(1)
-
-            next_btn = first_visible(
-                page,
-                [
-                    'a:has-text("Next")',
-                    'button:has-text("Next")',
-                    'a[aria-label*="next" i]',
-                    'a[title*="next" i]',
-                ],
-            )
-            if not next_btn:
-                break
+            next_url = build_next_search_url(page.url, page_index + 1)
+            print(f"[NAUKRI] Moving to page {page_index + 1}: {next_url}")
             try:
-                next_btn.click()
-                page.wait_for_timeout(2200)
+                page.goto(next_url, wait_until="domcontentloaded")
+                if not page.is_closed():
+                    page.wait_for_timeout(4000)
+                apply_last_24h_filter(page)
+                apply_salary_filter_lpa_range(page, ranges=parse_salary_ranges_lpa(salary_ranges))
                 page_index += 1
             except Exception as ex:
                 if is_closed_error(ex):

@@ -1,12 +1,30 @@
 import os
 import time
-from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlencode, urlparse, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
-from job_apply_utils import append_external_link, read_bool_env, salary_meets_user_target
+from ai_job_agent import build_agent
+from job_apply_utils import ask_for_missing_answer, append_external_link, read_bool_env, salary_meets_user_target
+from resume_utils import build_job_search_terms, find_resume_path, read_resume_text
+
+
+def get_resume_job_context():
+    load_dotenv()
+    resume_path = find_resume_path(os.getenv("RESUME_PATH"))
+    resume_text = read_resume_text(resume_path)
+    desired_salary = int(os.getenv("DESIRED_SALARY_INR", os.getenv("MIN_SALARY_INR", "2500000")))
+    terms = build_job_search_terms(resume_text, desired_salary_inr=desired_salary)
+    return resume_path, terms
+
+
+def is_resume_relevant(title: str, company: str, location: str, salary_text: str, keywords) -> bool:
+    if not keywords:
+        return True
+    haystack = " ".join([title, company, location, salary_text]).lower()
+    return any(keyword.lower() in haystack for keyword in keywords)
 
 
 def is_internal_linkedin(url: str) -> bool:
@@ -108,7 +126,7 @@ def ensure_initial_linkedin_session(page, context, email: str, password: str, lo
     return ok
 
 
-def fill_common_questions(modal):
+def fill_common_questions(modal, csv_path: str):
     values = {
         "name": os.getenv("APPLICANT_NAME", ""),
         "phone": os.getenv("APPLICANT_PHONE", ""),
@@ -146,6 +164,15 @@ def fill_common_questions(modal):
                 inp.fill(to_fill)
             except Exception:
                 pass
+        else:
+            label_text = label_text.strip()
+            if label_text:
+                answer = ask_for_missing_answer(label_text, csv_path=csv_path)
+                if answer:
+                    try:
+                        inp.fill(answer)
+                    except Exception:
+                        pass
 
     # Default answer yes where radio buttons exist.
     yes_options = modal.locator('label:has-text("Yes"), span:has-text("Yes")')
@@ -156,10 +183,10 @@ def fill_common_questions(modal):
             pass
 
 
-def run_easy_apply(modal) -> bool:
+def run_easy_apply(modal, csv_path: str) -> bool:
     # Best-effort multi-step submit flow.
     for _ in range(8):
-        fill_common_questions(modal)
+        fill_common_questions(modal, csv_path)
         for label in ["Next", "Review", "Submit application", "Submit"]:
             btn = modal.locator(f'button:has-text("{label}")')
             if btn.count() > 0:
@@ -301,13 +328,16 @@ def run():
 
     email = os.getenv("LINKEDIN_EMAIL", "")
     password = os.getenv("LINKEDIN_PASSWORD", "")
-    min_salary = float(os.getenv("MIN_SALARY_INR", "2500000"))
+    min_salary = float(os.getenv("DESIRED_SALARY_INR", os.getenv("MIN_SALARY_INR", "2500000")))
     max_jobs = int(os.getenv("MAX_JOBS_PER_PLATFORM", "30"))
     csv_path = os.getenv("EXTERNAL_CSV_PATH", "external_apply_links.csv")
     state_path = os.getenv("LINKEDIN_STATE_PATH", ".linkedin_storage_state.json")
     login_wait = int(os.getenv("LOGIN_WAIT_SECONDS", "35"))
     manual_easy_apply_wait = int(os.getenv("LINKEDIN_MANUAL_EASY_APPLY_WAIT_SECONDS", "60"))
     headless = read_bool_env("HEADLESS", False)
+    resume_path, resume_terms = get_resume_job_context()
+    keywords = resume_terms["keywords"]
+    agent = build_agent()
 
     if not email or not password:
         raise ValueError("Set LINKEDIN_EMAIL and LINKEDIN_PASSWORD in .env")
@@ -324,7 +354,8 @@ def run():
             print("[LINKEDIN] Login could not be verified. Complete login in browser and rerun.")
             return
 
-        search_base_url = "https://www.linkedin.com/jobs/search/?keywords=Python&f_AL=true"
+        search_terms = " ".join(keywords[:4]) if keywords else "python"
+        search_base_url = f"https://www.linkedin.com/jobs/search/?keywords={quote(search_terms)}&f_AL=true"
         processed = 0
         applied_count = 0
         seen_cards = set()
@@ -392,8 +423,15 @@ def run():
                     except Exception:
                         salary_text = ""
 
+                if not is_resume_relevant(title, company, location, salary_text, keywords):
+                    print(f"[LINKEDIN][SKIP] Resume keywords not present: {title} | {company}")
+                    continue
+
                 if salary_text and not salary_meets_user_target(salary_text, location, min_salary):
                     continue
+
+                plan = agent.build_application_plan(title, company, salary_text or "", resume_path)
+                print(f"[LINKEDIN][AI] {plan.get('summary')} | keywords: {', '.join(plan.get('matching_keywords', [])[:4])}")
 
                 easy_apply = page.locator('button:has-text("Easy Apply"), button.jobs-apply-button:has-text("Easy Apply")')
                 external_apply = page.locator('a:has-text("Apply"), button:has-text("Apply")')
