@@ -1,0 +1,43 @@
+# Ignore environment file
+*.env
+
+# Ignore CSV files
+*.csv
+
+# Ignore JSON files
+*.json
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+env/
+ENV/
+.env
+.env.*
+.vscode/
+.idea/
+node_modules/
+dist/
+build/
+.DS_Store
+/*.sqlite
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+.venv/
+pip-log.txt
+pip-delete-this-directory.txt
+/.mypy_cache/
+/.tox/
+/.naukri_storage_state.json
+/.naukri_gulf_storage_state.json
+/.linkedin_storage_state.json
+/.linkedin_storage_state_15s.json
+/.linkedin_storage_state_fixrun.json
+
+
+# Ignore all JSON and CSV data files (e.g., storage states, exports)
+*.json
+*.csv
