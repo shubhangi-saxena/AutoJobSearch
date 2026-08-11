@@ -33,3 +33,9 @@ class NaukriSalaryFilterTests(unittest.TestCase):
             "https://www.naukri.com/python-jobs-3?jobAge=1",
             build_next_search_url("https://www.naukri.com/python-jobs-2?jobAge=1", 3),
         )
+
+    def test_build_next_search_url_updates_query_page_numbers(self):
+        self.assertEqual(
+            "https://www.naukri.com/python-jobs?page=3&jobAge=1",
+            build_next_search_url("https://www.naukri.com/python-jobs?page=2&jobAge=1", 3),
+        )

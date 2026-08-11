@@ -125,3 +125,48 @@ external_apply_links.csv columns:
 - LOGIN_WAIT_SECONDS: time allowed for manual security steps
 - INDEED_PASSKEY: passkey value used in Indeed flow
 
+## Naukri Custom URL (Apply to All Pages)
+
+### Feature Overview
+
+You can provide a custom search URL to **naukri_apply.py** to apply on all jobs across multiple pages matching your specific filters. This is useful when you have a pre-configured URL with custom filters (salary, experience, location, etc.).
+
+### Usage Methods
+
+#### Method 1: Command-Line Argument (Recommended)
+
+```powershell
+python .\naukri_apply.py "https://www.naukri.com/python-jobs?k=python&nignbevent_src=jobsearchDeskGNB&wfhType=2&experience=8&ctcFilter=25to50&ctcFilter=50to75"
+```
+
+#### Method 2: Environment Variable
+
+Add to your `.env` file:
+
+```
+NAUKRI_CUSTOM_SEARCH_URL=https://www.naukri.com/python-jobs?k=python&nignbevent_src=jobsearchDeskGNB&wfhType=2&experience=8&ctcFilter=25to50&ctcFilter=50to75
+```
+
+Then run:
+
+```powershell
+python .\naukri_apply.py
+```
+
+### Filter Behavior
+
+When using a custom URL:
+- **Filters are skipped by default** (since your URL already has filters applied)
+- To re-apply filters anyway, set: `NAUKRI_SKIP_FILTERS_FOR_CUSTOM_URL=false`
+
+When NOT using a custom URL:
+- Filters are applied automatically (last 24h, salary range, experience <= 8 years)
+
+### Features
+
+- Automatically paginate through all pages
+- Apply to all matching jobs
+- Resume-based AI evaluation for each application
+- Respects salary and experience filters
+- Logs external/manual-apply links to CSV
+
